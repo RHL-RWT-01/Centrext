@@ -42,20 +42,27 @@ func loadEmbedder(h string) domain.Embedder {
 
 func (a *app) cmdEmbeddings(ctx context.Context, h string, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: centrext embeddings enable|key|status|sync|disable")
+		return errors.New("usage: centrext embeddings set|key|show|sync|off")
 	}
 	switch args[0] {
-	case "enable":
-		fs := newFlags("embeddings enable")
+	case "set", "enable":
+		fs := newFlags("embeddings " + args[0])
 		provider := fs.String("provider", embeddings.OpenAI, "openai, voyage or openai-compatible")
 		model := fs.String("model", "", "model name (default depends on the provider)")
 		baseURL := fs.String("base-url", "", "API base URL (openai-compatible)")
+		keyStdin := fs.Bool("key-stdin", false, "read the API key from stdin and store it in the OS keychain")
 		if _, err := parse(fs, args[1:]); err != nil {
 			return err
 		}
 		cfg, err := embeddings.Config{Provider: *provider, Model: *model, BaseURL: *baseURL}.Defaults()
 		if err != nil {
 			return err
+		}
+		if *keyStdin {
+			// Store the key before the config, so a failed store leaves embeddings off.
+			if err := storeKey(h); err != nil {
+				return err
+			}
 		}
 		if err := embeddings.SaveConfig(h, cfg); err != nil {
 			return err
@@ -70,27 +77,12 @@ func (a *app) cmdEmbeddings(ctx context.Context, h string, args []string) error 
 		fmt.Println("local_only namespaces (the default) stay lexical. Opt one in with `centrext namespace policy NS local_primary`.")
 		return nil
 	case "key":
-		key, err := readSecret("API key: ")
-		if err != nil {
-			return err
-		}
-		if key == "" {
-			return errors.New("no key given")
-		}
-		src, err := keystore.StoreEmbeddingsKey(h, key)
-		if err != nil {
-			return fmt.Errorf("store the key: %w", err)
-		}
-		fmt.Println("Stored the embeddings API key in the " + string(src) + ".")
-		if src == keystore.FromFile {
-			fmt.Println("No usable OS keychain, so it's in a file readable only by you (ADR-026).")
-		}
-		return nil
-	case "status", "sync":
+		return storeKey(h)
+	case "status", "show", "sync":
 		emb := loadEmbedder(h)
 		if emb == nil {
 			if _, ok, _ := embeddings.LoadConfig(h); !ok {
-				fmt.Println("Embeddings are off; search is lexical. Enable with `centrext embeddings enable`.")
+				fmt.Println("Embeddings are off; search is lexical. Enable with `centrext embeddings set`.")
 				return nil
 			}
 			return keystore.ErrNoEmbeddingsKey
@@ -109,11 +101,11 @@ func (a *app) cmdEmbeddings(ctx context.Context, h string, args []string) error 
 		if len(names) > 0 {
 			fmt.Printf("Not embedded (local_only): %s\n", strings.Join(names, ", "))
 		}
-		if args[0] == "status" && st.Embedded < st.Active {
+		if args[0] != "sync" && st.Embedded < st.Active {
 			fmt.Println("Missing vectors are computed on the next search, or now with `centrext embeddings sync`.")
 		}
 		return nil
-	case "disable":
+	case "off", "disable":
 		if err := embeddings.RemoveConfig(h); err != nil {
 			return err
 		}
@@ -124,6 +116,28 @@ func (a *app) cmdEmbeddings(ctx context.Context, h string, args []string) error 
 		return nil
 	}
 	return fmt.Errorf("unknown embeddings command %q", args[0])
+}
+
+// storeKey reads the API key (no echo on a terminal) and stores it in the OS
+// keychain, or a file only the user can read when there is none. The key is
+// never printed or written to the config file.
+func storeKey(h string) error {
+	key, err := readSecret("API key: ")
+	if err != nil {
+		return err
+	}
+	if key == "" {
+		return errors.New("no key given")
+	}
+	src, err := keystore.StoreEmbeddingsKey(h, key)
+	if err != nil {
+		return fmt.Errorf("store the key: %w", err)
+	}
+	fmt.Println("Stored the embeddings API key in the " + string(src) + ".")
+	if src == keystore.FromFile {
+		fmt.Println("No usable OS keychain, so it's in a file readable only by you (ADR-026).")
+	}
+	return nil
 }
 
 // readSecret reads one line without echo on a terminal, or from a pipe.

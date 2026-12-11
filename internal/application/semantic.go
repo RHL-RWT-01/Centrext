@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"time"
 
@@ -23,6 +24,9 @@ func WithEmbedder(e domain.Embedder) Option { return func(s *Service) { s.embedd
 
 // WithRanking overrides the hybrid ranking weights (eval tuning).
 func WithRanking(w retrieval.Weights) Option { return func(s *Service) { s.ranking = w } }
+
+// WithSemanticTimeout overrides SemanticTimeout (tests).
+func WithSemanticTimeout(d time.Duration) Option { return func(s *Service) { s.semanticTimeout = d } }
 
 // WithWarn receives problems that don't fail an operation, such as an
 // embeddings API error that made a search fall back to lexical.
@@ -75,6 +79,9 @@ func (s *Service) indexMissing(ctx context.Context, nsIDs []string, limit int) (
 	if err != nil {
 		return 0, err
 	}
+	if len(vecs) != len(jobs) {
+		return 0, fmt.Errorf("embeddings API returned %d vectors for %d texts", len(vecs), len(jobs))
+	}
 	err = s.store.InTx(ctx, func(tx domain.Tx) error {
 		now := s.now()
 		for i, j := range jobs {
@@ -105,17 +112,20 @@ func (s *Service) queryVector(ctx context.Context, actor domain.Actor, q SearchQ
 	}); err != nil || len(eligible) == 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, SemanticTimeout)
+	// Indexing and the query vector share one budget.
+	ctx, cancel := context.WithTimeout(ctx, s.semanticTimeout)
 	defer cancel()
 	if _, err := s.indexMissing(ctx, eligible, IndexBatch); err != nil {
 		s.warnf("embeddings: indexing failed, using lexical search: " + err.Error())
 		return nil
 	}
 	vecs, err := s.embedder.Embed(ctx, []string{q.Query}, domain.EmbedQuery)
-	if err != nil || len(vecs) != 1 {
-		if err != nil {
-			s.warnf("embeddings: query failed, using lexical search: " + err.Error())
-		}
+	if err != nil {
+		s.warnf("embeddings: query failed, using lexical search: " + err.Error())
+		return nil
+	}
+	if len(vecs) != 1 || len(vecs[0]) == 0 {
+		s.warnf("embeddings: the API returned no query vector, using lexical search")
 		return nil
 	}
 	return vecs[0]
@@ -183,7 +193,7 @@ func (s *Service) EmbeddingStatus(ctx context.Context, actor domain.Actor, sync 
 		return st, err
 	}
 	if s.embedder == nil {
-		return st, domain.Invalidf("embeddings aren't enabled; run `centrext embeddings enable`")
+		return st, domain.Invalidf("embeddings aren't enabled; run `centrext embeddings set`")
 	}
 	st.Model = s.embedder.Model()
 	var ids []string

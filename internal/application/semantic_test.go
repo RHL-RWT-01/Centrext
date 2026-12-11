@@ -179,6 +179,77 @@ func TestSemanticFailureFallsBackToLexical(t *testing.T) {
 	}
 }
 
+// blockingEmbedder never answers before the context ends, like a hung API.
+type blockingEmbedder struct{ calls int }
+
+func (*blockingEmbedder) Model() string { return "fake/blocking" }
+
+func (e *blockingEmbedder) Embed(ctx context.Context, _ []string, _ domain.EmbedKind) ([][]float32, error) {
+	e.calls++
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestSemanticTimeoutFallsBackToLexical(t *testing.T) {
+	emb := &blockingEmbedder{}
+	var warnings []string
+	f := newFixture(t)
+	f.svc = application.New(f.store, application.WithEmbedder(emb), application.WithSemanticTimeout(50*time.Millisecond),
+		application.WithWarn(func(m string) { warnings = append(warnings, m) }),
+		application.WithClock(func() time.Time { f.now = f.now.Add(time.Millisecond); return f.now }))
+	shop := f.sharedNamespace("shop")
+	a := f.agent("cursor")
+	f.propose(a, application.ProposeInput{NamespaceID: shop.ID, Kind: domain.KindCreate, Origin: domain.OriginExplicit,
+		Type: domain.TypeDecision, Title: "Orders in PostgreSQL", Body: "Orders live in PostgreSQL."})
+	start := time.Now()
+	res, err := f.svc.Search(f.ctx, a, application.SearchQuery{Query: "postgresql orders"})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Head.Title != "Orders in PostgreSQL" {
+		t.Fatalf("a timeout must fall back to lexical results: %+v %v", titles(res), err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("the semantic budget was not enforced")
+	}
+	if emb.calls == 0 || len(warnings) != 1 || !strings.Contains(warnings[0], "lexical") {
+		t.Fatalf("calls %d, warnings %v", emb.calls, warnings)
+	}
+}
+
+func TestSearchScopedToLocalOnlySendsNothing(t *testing.T) {
+	emb := &conceptEmbedder{}
+	f := semanticFixture(t, emb, nil)
+	shop := f.sharedNamespace("shop")
+	a := f.agent("cursor")
+	f.propose(a, application.ProposeInput{NamespaceID: shop.ID, Kind: domain.KindCreate, Origin: domain.OriginExplicit,
+		Type: domain.TypeDecision, Title: "Orders in PostgreSQL", Body: "Orders live in PostgreSQL."})
+	f.propose(a, application.ProposeInput{Kind: domain.KindCreate, Origin: domain.OriginExplicit,
+		Type: domain.TypeFact, Title: "Private storage notes", Body: "Personal records are stored on an encrypted disk."})
+	// Searching only the local_only Personal namespace: neither the query nor
+	// any document may leave the device.
+	res, err := f.svc.Search(f.ctx, a, application.SearchQuery{Query: "where are personal records stored", NamespaceID: f.ns.ID})
+	if err != nil || len(res.Items) != 1 || res.Items[0].Head.Title != "Private storage notes" {
+		t.Fatalf("lexical results in the local_only namespace: %+v %v", titles(res), err)
+	}
+	emb.mu.Lock()
+	sent := append([]string(nil), emb.sent...)
+	emb.mu.Unlock()
+	if len(sent) != 0 {
+		t.Fatalf("nothing may be sent for a local_only search, got %q", sent)
+	}
+	// A full sync and an unscoped search still never send Personal content.
+	if _, err := f.svc.EmbeddingStatus(f.ctx, f.user, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Search(f.ctx, a, application.SearchQuery{Query: "where are records stored"}); err != nil {
+		t.Fatal(err)
+	}
+	if emb.sentContaining("Private storage") || emb.sentContaining("encrypted disk") {
+		t.Fatal("local_only content was sent to the embeddings API")
+	}
+	if !emb.sentContaining("Orders live in PostgreSQL") {
+		t.Fatal("eligible content should have been indexed")
+	}
+}
+
 func TestRevisionsAreReembedded(t *testing.T) {
 	emb := &conceptEmbedder{}
 	f := semanticFixture(t, emb, nil)

@@ -7,9 +7,13 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"centrext/internal/domain"
 	"centrext/internal/infrastructure/embeddings"
@@ -83,6 +87,132 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if _, err := (embeddings.Config{Provider: "openai-compatible"}).Defaults(); err == nil {
 		t.Fatal("openai-compatible needs a base URL and model")
+	}
+}
+
+func TestClientOpenAIRequestShape(t *testing.T) {
+	bodies := make(chan map[string]any, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		json.NewDecoder(r.Body).Decode(&body)
+		bodies <- body
+		n := len(body["input"].([]any))
+		var data []map[string]any
+		for i := range n {
+			data = append(data, map[string]any{"index": i, "embedding": []float64{0, 2}})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+	cfg, err := embeddings.Config{Provider: embeddings.OpenAI, BaseURL: srv.URL + "/"}.Defaults()
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := "a" + strings.Repeat("é", 20000) // the byte limit falls inside a character
+	vs, err := embeddings.New(cfg, "k", time.Second).Embed(context.Background(), []string{"  ", long}, domain.EmbedDocument)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := <-bodies
+	if _, ok := body["input_type"]; ok || body["encoding_format"] != "float" || body["model"] != "text-embedding-3-small" {
+		t.Fatalf("openai request: %v", body)
+	}
+	in := body["input"].([]any)
+	if in[0] != "-" {
+		t.Fatalf("empty input must be replaced: %q", in[0])
+	}
+	if s := in[1].(string); len(s) > 24000 || !utf8.ValidString(s) || len(s) < 23990 {
+		t.Fatalf("long input must be cut to the limit on a character boundary: %d bytes", len(s))
+	}
+	if len(vs) != 2 || vs[1][1] != 1 {
+		t.Fatalf("vectors %v", vs)
+	}
+}
+
+func TestClientVoyageErrorDetailAndMalformedResponses(t *testing.T) {
+	embed := func(status int, reply string) error {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(status)
+			w.Write([]byte(reply))
+		}))
+		defer srv.Close()
+		cfg, _ := embeddings.Config{Provider: embeddings.OpenAICompatible, BaseURL: srv.URL, Model: "m"}.Defaults()
+		_, err := embeddings.New(cfg, "k", time.Second).Embed(context.Background(), []string{"a", "b"}, domain.EmbedQuery)
+		return err
+	}
+	if err := embed(400, `{"detail":"input_type must be query or document"}`); err == nil ||
+		!strings.Contains(err.Error(), "input_type must be") || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("voyage detail: %v", err)
+	}
+	if err := embed(502, `<html>bad gateway</html>`); err == nil || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("non-JSON error body: %v", err)
+	}
+	if err := embed(200, `{"data":[{"index":0,"embedding":[1]}]}`); err == nil {
+		t.Fatal("fewer vectors than inputs must fail")
+	}
+	if err := embed(200, `{"data":[{"index":0,"embedding":[1]},{"index":0,"embedding":[1]}]}`); err == nil {
+		t.Fatal("a duplicate index must fail")
+	}
+}
+
+func TestBaseURLMustBeHTTPSOrLocal(t *testing.T) {
+	ok := []string{"https://api.example.com/v1", "http://localhost:11434/v1", "http://127.0.0.1:8080"}
+	bad := []string{"http://example.com/v1", "http://localhost.example.com/v1", "http://127.0.0.1.nip.io/v1",
+		"ftp://example.com", "api.example.com/v1", "https://user:pass@example.com/v1"}
+	for _, u := range ok {
+		if _, err := (embeddings.Config{Provider: embeddings.OpenAICompatible, Model: "m", BaseURL: u}).Defaults(); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	for _, u := range bad {
+		if _, err := (embeddings.Config{Provider: embeddings.OpenAICompatible, Model: "m", BaseURL: u}).Defaults(); err == nil {
+			t.Errorf("%s must be refused", u)
+		}
+	}
+	if _, err := (embeddings.Config{Provider: "cohere"}).Defaults(); err == nil {
+		t.Error("unknown providers must be refused")
+	}
+}
+
+func TestKeyEnvOrder(t *testing.T) {
+	cases := map[string][]string{
+		embeddings.OpenAI:           {"CENTREXT_EMBEDDINGS_KEY", "OPENAI_API_KEY"},
+		embeddings.Voyage:           {"CENTREXT_EMBEDDINGS_KEY", "VOYAGE_API_KEY"},
+		embeddings.OpenAICompatible: {"CENTREXT_EMBEDDINGS_KEY"},
+	}
+	for p, want := range cases {
+		if got := embeddings.KeyEnv(p); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestConfigFileRoundTripHoldsNoSecret(t *testing.T) {
+	home := t.TempDir()
+	if _, ok, err := embeddings.LoadConfig(home); ok || err != nil {
+		t.Fatalf("no config yet: %v %v", ok, err)
+	}
+	cfg, _ := embeddings.Config{Provider: embeddings.Voyage}.Defaults()
+	if err := embeddings.SaveConfig(home, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := embeddings.LoadConfig(home)
+	if err != nil || !ok || got != cfg {
+		t.Fatalf("%+v %v %v", got, ok, err)
+	}
+	path := filepath.Join(home, embeddings.ConfigFile)
+	if st, _ := os.Stat(path); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("config mode %v", st.Mode().Perm())
+	}
+	b, _ := os.ReadFile(path)
+	if strings.Contains(strings.ToLower(string(b)), "key") {
+		t.Fatalf("config file must hold no key: %s", b)
+	}
+	if err := embeddings.RemoveConfig(home); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := embeddings.LoadConfig(home); ok {
+		t.Fatal("removed config still loads")
 	}
 }
 

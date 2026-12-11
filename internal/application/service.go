@@ -25,6 +25,8 @@ type Service struct {
 	embedder domain.Embedder // nil: lexical search only
 	warn     func(msg string)
 	ranking  retrieval.Weights
+
+	semanticTimeout time.Duration // budget for embeddings work in one search
 }
 
 // Option configures a Service.
@@ -49,7 +51,8 @@ func (s *Service) changed(ctx context.Context, namespaceID string) {
 
 // New creates a Service.
 func New(store domain.Store, opts ...Option) *Service {
-	s := &Service{store: store, now: func() time.Time { return time.Now().UTC() }, ranking: retrieval.DefaultWeights}
+	s := &Service{store: store, now: func() time.Time { return time.Now().UTC() }, ranking: retrieval.DefaultWeights,
+		semanticTimeout: SemanticTimeout}
 	for _, o := range opts {
 		o(s)
 	}

@@ -23,7 +23,7 @@ func LoadConfig(home string) (cfg Config, ok bool, err error) {
 		return Config{}, false, err
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
-		return Config{}, false, errors.New(ConfigFile + " is not valid JSON; run `centrext embeddings enable` again")
+		return Config{}, false, errors.New(ConfigFile + " is not valid JSON; run `centrext embeddings set` again")
 	}
 	cfg, err = cfg.Defaults()
 	return cfg, err == nil, err

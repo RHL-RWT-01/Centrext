@@ -192,7 +192,18 @@ func (w Weights) Rank(cands []Candidate) []Scored {
 		out = append(out, Scored{Hit: domain.SearchHit{Context: c.Context, Lexical: c.Lexical},
 			Score: math.Round(score*TrustWeight(c.Context.HeadTrust)*1000) / 1000})
 	}
-	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	// Scores are rounded, so ties happen. Break them on the raw lexical score,
+	// then the context id, so the order never depends on input order.
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Score != b.Score {
+			return a.Score > b.Score
+		}
+		if a.Hit.Lexical != b.Hit.Lexical {
+			return a.Hit.Lexical > b.Hit.Lexical
+		}
+		return a.Hit.Context.ID < b.Hit.Context.ID
+	})
 	if len(out) > 0 && w.MinRelative > 0 {
 		cut := out[0].Score * w.MinRelative
 		for i, s := range out {

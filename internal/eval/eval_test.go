@@ -4,15 +4,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"hash/fnv"
-	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 	"time"
-	"unicode"
 
 	"centrext/internal/application"
 	"centrext/internal/domain"
@@ -168,23 +165,54 @@ func TestRetrievalEval(t *testing.T) {
 	checkFloors(t, ms["all"])
 }
 
-// TestHybridPlumbing runs the hybrid path over the whole corpus with a local
-// hashed bag-of-words embedder. It checks wiring, not quality (the stand-in
-// is a poor model): no stale results through the semantic path, every item
-// gets indexed, and keyword queries still find their answer first.
-func TestHybridPlumbing(t *testing.T) {
+// Hybrid floors for the offline embedder (eval.OfflineEmbedder) with
+// retrieval.DefaultWeights. They must never be set below the lexical floors:
+// adding the semantic signal may not make search worse. They start at the
+// lexical floors; raise them to the measured values (see the -v log).
+const (
+	floorHybridPrecision = floorPrecision
+	floorHybridRecall    = floorRecall
+)
+
+// TestRetrievalHybrid runs the hybrid path over the whole corpus with the
+// deterministic offline embedder, so it needs no network and no recorded
+// vectors. It checks that the semantic path returns no stale results, indexes
+// every active item, keeps exact keyword matches first, and holds its floors.
+func TestRetrievalHybrid(t *testing.T) {
 	c := buildCorpus(t)
-	ms, _ := c.run(t, application.WithEmbedder(hashEmbedder{}))
-	t.Logf("hashed embedder:\n%s", eval.Report(ms))
-	if ms["all"].StaleQueries > 0 {
-		t.Errorf("stale retrieval in %d queries through the semantic path", ms["all"].StaleQueries)
+	lex, _ := c.run(t)
+	emb := eval.OfflineEmbedder{}
+	ms, misses := c.run(t, application.WithEmbedder(emb), application.WithRanking(retrieval.DefaultWeights))
+	t.Logf("hybrid (%s, default weights):\n%s\nlexical for comparison:\n%s", emb.Model(), eval.Report(ms), eval.Report(lex))
+	t.Logf("top result not relevant (%d):\n  %s", len(misses), strings.Join(misses, "\n  "))
+	all := ms["all"]
+	if all.StaleQueries > 0 {
+		t.Errorf("stale retrieval in %d queries through the semantic path", all.StaleQueries)
 	}
-	if ms["keyword"].Hit1 < 1 {
-		t.Errorf("keyword hit@1 %.2f; semantic candidates must not push out exact matches", ms["keyword"].Hit1)
+	if all.Precision < floorHybridPrecision || all.Recall < floorHybridRecall {
+		t.Errorf("hybrid regression: P@5 %.2f (floor %.2f), R@5 %.2f (floor %.2f)", all.Precision, floorHybridPrecision, all.Recall, floorHybridRecall)
 	}
-	st, err := application.New(c.store, application.WithEmbedder(hashEmbedder{})).EmbeddingStatus(context.Background(), userOf(t, c), false)
+	if k := ms["keyword"]; k != nil && k.Hit1 < 1 {
+		t.Errorf("keyword hit@1 %.2f; semantic candidates must not push out exact matches", k.Hit1)
+	}
+	st, err := application.New(c.store, application.WithEmbedder(emb)).EmbeddingStatus(context.Background(), userOf(t, c), false)
 	if err != nil || st.Embedded != st.Active || st.Active == 0 {
 		t.Errorf("searches should have indexed every active item: %+v %v", st, err)
+	}
+	if os.Getenv("CENTREXT_EVAL_SWEEP") != "" {
+		sweep(t, c, emb)
+	}
+}
+
+func TestOfflineEmbedderIsDeterministicAndUnitLength(t *testing.T) {
+	emb := eval.OfflineEmbedder{}
+	a, _ := emb.Embed(context.Background(), []string{"Which company handles checkout billing?", "Payments via Stripe Checkout"}, domain.EmbedQuery)
+	b, _ := emb.Embed(context.Background(), []string{"Which company handles checkout billing?"}, domain.EmbedDocument)
+	if embeddings.Cosine(a[0], b[0]) < 0.9999 || embeddings.Cosine(a[0], a[0]) < 0.9999 {
+		t.Fatal("same text must give the same unit vector")
+	}
+	if embeddings.Cosine(a[0], a[1]) < 0.3 {
+		t.Fatalf("synonyms should bring a paraphrase close: %.2f", embeddings.Cosine(a[0], a[1]))
 	}
 }
 
@@ -267,7 +295,7 @@ func userOf(t *testing.T, c *corpus) domain.Actor {
 // sweep grid-searches the ranking weights on recorded vectors. Choosing
 // weights on the same 60 queries they're scored on overfits; treat the result
 // as a direction and re-check on real queries.
-func sweep(t *testing.T, c *corpus, cache *eval.VectorCache) {
+func sweep(t *testing.T, c *corpus, cache domain.Embedder) {
 	type row struct {
 		w   retrieval.Weights
 		all eval.Metrics
@@ -305,35 +333,6 @@ func sweep(t *testing.T, c *corpus, cache *eval.VectorCache) {
 	t.Logf("%s sweep, best of %d:\n%s", cache.Model(), len(rows), b.String())
 }
 
-// hashEmbedder hashes words into a fixed-size vector: a local stand-in with
-// lexical-like behavior, used only to test the hybrid wiring.
-type hashEmbedder struct{}
-
-func (hashEmbedder) Model() string { return "test/hash" }
-
-func (hashEmbedder) Embed(_ context.Context, texts []string, _ domain.EmbedKind) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i, t := range texts {
-		v := make([]float32, 256)
-		for _, w := range strings.FieldsFunc(strings.ToLower(t), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
-			h := fnv.New32a()
-			h.Write([]byte(w))
-			v[h.Sum32()%256]++
-		}
-		var n float64
-		for _, x := range v {
-			n += float64(x * x)
-		}
-		for j := range v {
-			if n > 0 {
-				v[j] /= float32(math.Sqrt(n))
-			}
-		}
-		out[i] = v
-	}
-	return out, nil
-}
-
 func contains(list []string, s string) bool {
 	for _, x := range list {
 		if x == s {
@@ -363,7 +362,7 @@ func TestScore(t *testing.T) {
 
 func TestVectorCacheRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "v.json")
-	rec, err := eval.LoadVectorCache(path, hashEmbedder{})
+	rec, err := eval.LoadVectorCache(path, eval.OfflineEmbedder{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +375,7 @@ func TestVectorCacheRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := replay.Embed(context.Background(), []string{"orders in postgres"}, domain.EmbedDocument)
-	if err != nil || replay.Model() != "test/hash" || embeddings.Cosine(got[0], want[0]) < 0.9999 {
+	if err != nil || replay.Model() != (eval.OfflineEmbedder{}).Model() || embeddings.Cosine(got[0], want[0]) < 0.9999 {
 		t.Fatalf("replay: %v %v", err, replay.Model())
 	}
 	if _, err := replay.Embed(context.Background(), []string{"orders in postgres"}, domain.EmbedQuery); err == nil {
@@ -387,9 +386,11 @@ func TestVectorCacheRoundTrip(t *testing.T) {
 // Floors for per-prompt injection at the default gate (ADR-024). Precision
 // and silence matter more than hit rate: wrong context nobody asked for
 // misleads the agent, while a miss leaves context_search as the fallback.
+// At DefaultMinTerms the eval measured 93% precision and silence on every
+// no-answer prompt (see DefaultMinTerms).
 const (
-	floorInjectPrecision = 0.85
-	floorInjectSilence   = 0.85 // share of no-answer prompts that get nothing
+	floorInjectPrecision = 0.90
+	floorInjectSilence   = 1.0 // share of no-answer prompts that get nothing
 )
 
 // TestPromptInjectionEval measures PromptContext on labeled prompts at
@@ -413,6 +414,9 @@ func TestPromptInjectionEval(t *testing.T) {
 			}
 			r := eval.Result{Query: q}
 			for _, it := range res.Items {
+				if it.Context.HeadTrust == domain.TrustAgentReported {
+					t.Errorf("%q: agent_reported item injected", q.Q)
+				}
 				k := c.keys[it.Context.ID]
 				r.Returned = append(r.Returned, k)
 				if !contains(q.Relevant, k) {
