@@ -12,6 +12,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -48,11 +49,29 @@ func (c Config) Defaults() (Config, error) {
 	default:
 		return c, fmt.Errorf("unknown provider %q; use openai, voyage or openai-compatible", c.Provider)
 	}
-	if !strings.HasPrefix(c.BaseURL, "https://") && !strings.HasPrefix(c.BaseURL, "http://localhost") && !strings.HasPrefix(c.BaseURL, "http://127.0.0.1") {
-		return c, errors.New("base URL must use https (plain http only for localhost)")
+	if err := checkBaseURL(c.BaseURL); err != nil {
+		return c, err
 	}
 	c.BaseURL = strings.TrimRight(c.BaseURL, "/")
 	return c, nil
+}
+
+// checkBaseURL allows https anywhere and plain http only to this machine.
+// It parses the URL so "http://localhost.example.com" doesn't pass as local.
+func checkBaseURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil {
+		return errors.New("base URL must be an absolute URL like https://host/v1, without credentials")
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if h := u.Hostname(); h == "localhost" || h == "127.0.0.1" {
+			return nil
+		}
+	}
+	return errors.New("base URL must use https (plain http only for localhost)")
 }
 
 func or(v, d string) string {
@@ -132,7 +151,7 @@ func (c *Client) embedBatch(ctx context.Context, texts []string, kind domain.Emb
 	req := request{Model: c.cfg.Model, Input: make([]string, len(texts))}
 	for i, t := range texts {
 		if len(t) > maxChars {
-			t = t[:maxChars]
+			t = strings.ToValidUTF8(t[:maxChars], "") // don't split a multi-byte character
 		}
 		if strings.TrimSpace(t) == "" {
 			t = "-" // providers reject empty input

@@ -285,6 +285,38 @@ func TestAccessOverMCP(t *testing.T) {
 	}
 }
 
+// context_search is a thin layer over Service.Search: same items, same order.
+func TestSearchMatchesServiceOverMCP(t *testing.T) {
+	e := newEnv(t)
+	personal, _ := e.svc.FindNamespace(e.ctx, e.user, application.PersonalNamespace)
+	for _, it := range [][2]string{
+		{"Orders database", "Orders live in PostgreSQL behind a transactional outbox."},
+		{"Orders read path", "Order reads go to PostgreSQL replicas."},
+		{"Payments", "Stripe hosted checkout."},
+	} {
+		in := application.ProposeInput{NamespaceID: personal.ID, Kind: domain.KindCreate, Origin: domain.OriginUser,
+			Type: domain.TypeDecision, Title: it[0], Body: it[1]}
+		if _, err := e.svc.Propose(e.ctx, e.user, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent := e.agent("cursor")
+	cs := e.connect(agent, mcpx.Options{})
+	got, _ := call[mcpx.SearchOut](t, cs, "context_search", map[string]any{"query": "orders postgresql"}, false)
+	want, err := e.svc.Search(e.ctx, agent, application.SearchQuery{Query: "orders postgresql", NamespaceID: personal.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Results) != len(want.Items) || len(want.Items) == 0 {
+		t.Fatalf("mcp %+v, service %+v", got.Results, want.Items)
+	}
+	for i := range want.Items {
+		if got.Results[i].ID != want.Items[i].Context.ID || got.Results[i].Score != want.Items[i].Score {
+			t.Fatalf("result %d: mcp %+v, service %+v", i, got.Results[i], want.Items[i])
+		}
+	}
+}
+
 func TestResourcesAndPrompts(t *testing.T) {
 	e := newEnv(t)
 	cs := e.connect(e.agent("claude-desktop"), mcpx.Options{})

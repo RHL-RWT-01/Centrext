@@ -36,6 +36,9 @@ func TestPromptContextGateTrustAndExclusions(t *testing.T) {
 	if got := ask(claude, "write a migration for the orders table in postgresql", db.ID); len(got) != 0 {
 		t.Fatalf("items already delivered this session must be skipped: %v", got)
 	}
+	if got := ask(claude, "postgresql"); len(got) != 0 {
+		t.Fatalf("a prompt with fewer than DefaultMinTerms terms must inject nothing: %v", got)
+	}
 	elsewhere, err := f.svc.CreateNamespace(f.ctx, f.user, application.NewNamespace{Name: "elsewhere"})
 	if err != nil {
 		t.Fatal(err)
@@ -43,5 +46,54 @@ func TestPromptContextGateTrustAndExclusions(t *testing.T) {
 	other := f.agent("cursor", elsewhere.ID)
 	if _, err := f.svc.PromptContext(f.ctx, other, application.PromptQuery{Prompt: "orders postgresql", NamespaceID: f.ns.ID}); err == nil {
 		t.Fatal("an agent without access must be refused")
+	}
+}
+
+func TestPromptContextBudgetLimitAndUsage(t *testing.T) {
+	f := newFixture(t)
+	claude := f.agent("claude-code")
+	for _, it := range [][2]string{
+		{"Orders database", "Orders live in PostgreSQL behind a transactional outbox."},
+		{"Orders read path", "Orders reads go to PostgreSQL replicas behind a pooler."},
+	} {
+		f.propose(claude, application.ProposeInput{Kind: domain.KindCreate, Origin: domain.OriginExplicit, Type: domain.TypeArchitecture,
+			Title: it[0], Body: it[1]})
+	}
+	prompt := "write a migration for the orders table in postgresql"
+
+	res, err := f.svc.PromptContext(f.ctx, claude, application.PromptQuery{Prompt: prompt, NamespaceID: f.ns.ID})
+	if err != nil || len(res.Items) != 1 || !res.Truncated || res.TokensUsed > 400 {
+		t.Fatalf("default limit is one item: %+v %v", res, err)
+	}
+	res, err = f.svc.PromptContext(f.ctx, claude, application.PromptQuery{Prompt: prompt, NamespaceID: f.ns.ID, TokenBudget: 5})
+	if err != nil || len(res.Items) != 0 || !res.Truncated {
+		t.Fatalf("items over the budget are dropped and flagged: %+v %v", res, err)
+	}
+
+	retrieved := func() int {
+		t.Helper()
+		stats, err := f.svc.CaptureStats(f.ctx, f.user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, s := range stats {
+			n += s.RetrievedByOther
+		}
+		return n
+	}
+	// The user's own lookups record no usage.
+	if _, err := f.svc.PromptContext(f.ctx, f.user, application.PromptQuery{Prompt: prompt, NamespaceID: f.ns.ID, Limit: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if n := retrieved(); n != 0 {
+		t.Fatalf("user prompt context recorded usage: %d", n)
+	}
+	cursor := f.agent("cursor")
+	if res, err := f.svc.PromptContext(f.ctx, cursor, application.PromptQuery{Prompt: prompt, NamespaceID: f.ns.ID}); err != nil || len(res.Items) != 1 {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if n := retrieved(); n != 1 {
+		t.Fatalf("an agent's prompt context should record one retrieval, got %d", n)
 	}
 }

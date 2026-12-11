@@ -117,7 +117,7 @@ func checkEmbeddings(ctx context.Context, h string, store *sqlite.Store, user do
 	cfg, ok, err := embeddings.LoadConfig(h)
 	switch {
 	case err != nil:
-		add(connect.Fail, "embeddings", err.Error(), "centrext embeddings enable")
+		add(connect.Fail, "embeddings", err.Error(), "centrext embeddings set")
 		return
 	case !ok:
 		add(connect.OK, "embeddings", "off; search is lexical", "")
@@ -140,5 +140,7 @@ func checkEmbeddings(ctx context.Context, h string, store *sqlite.Store, user do
 		add(connect.Warn, "embeddings", "enabled, but every namespace is local_only, so nothing is embedded", "centrext namespace policy NS local_primary")
 		return
 	}
-	add(connect.OK, "embeddings", fmt.Sprintf("%s: %d of %d items embedded in %d namespace(s)", st.Model, st.Embedded, st.Active, len(st.Eligible)), "")
+	// Report where the key comes from, never the key itself.
+	add(connect.OK, "embeddings", fmt.Sprintf("%s (key in %s): %d of %d items embedded in %d namespace(s)",
+		st.Model, src, st.Embedded, st.Active, len(st.Eligible)), "")
 }

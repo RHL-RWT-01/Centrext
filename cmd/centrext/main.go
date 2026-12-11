@@ -46,8 +46,8 @@ Usage:
   centrext connect NAME --manual           any other MCP client: register it and print its config
   centrext disconnect CLIENT [--dir DIR]
   centrext export [--dir DIR]              write user-verified decisions to .centrext-export/ in this repo
-  centrext embeddings enable [--provider openai|voyage|openai-compatible] [--model M] [--base-url URL]
-  centrext embeddings key | status | sync | disable    semantic search through a hosted API
+  centrext embeddings set [--provider openai|voyage|openai-compatible] [--model M] [--base-url URL] [--key-stdin]
+  centrext embeddings key | show | sync | off    semantic search through a hosted API
   centrext stats                           capture metrics: what gets saved, retrieved and used
   centrext store status | reencrypt         show or upgrade the store's encryption (ADR-025)
   centrext doctor                          check the install, clients and repos for leaked tokens
@@ -120,9 +120,12 @@ func openApp(ctx context.Context, create bool) (*app, error) {
 		return nil, err
 	}
 	var svc *application.Service
-	opts := []application.Option{application.WithWarn(func(msg string) { fmt.Fprintln(os.Stderr, "centrext:", msg) })}
+	var opts []application.Option
 	if emb := loadEmbedder(h); emb != nil {
-		opts = append(opts, application.WithEmbedder(emb))
+		// Warnings (an embeddings failure that made a search lexical) go to
+		// stderr, so they never mix with MCP or hook output on stdout.
+		opts = append(opts, application.WithEmbedder(emb),
+			application.WithWarn(func(msg string) { fmt.Fprintln(os.Stderr, "centrext:", msg) }))
 	}
 	svc = application.New(store, append(opts, application.WithOnChange(func(ctx context.Context, namespaceID string) {
 		// Keep Cursor rules files current (ADR-014). Never fails the change.

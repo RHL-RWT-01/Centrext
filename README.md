@@ -182,7 +182,9 @@ centrext review
 
 ## 🔎 Search
 
-Agents search with `context_search`, and you can use `centrext context search`. Search is full-text by default, ranked by trust, and never returns superseded or deleted items.
+Agents search with `context_search`, and you can use `centrext context search`. Search is full-text by default, ranked by trust, and never returns superseded, deleted or expired items. Results that score far below the best match are dropped, so a query doesn't return items that share only one common word.
+
+Access is checked first: search only ever looks inside the namespaces the agent may read, and ranking never widens that.
 
 <details>
 <summary><b>Semantic search</b>: find paraphrases through a hosted embeddings API (optional)</summary>
@@ -190,22 +192,32 @@ Agents search with `context_search`, and you can use `centrext context search`. 
 <br/>
 
 ```bash
-centrext embeddings enable --provider openai
+centrext embeddings set --provider openai
 ```
 
 ```bash
 centrext embeddings key
 ```
 
-Providers are `openai`, `voyage`, or any `openai-compatible` endpoint (with `--base-url` and `--model`). The key is kept in the keychain; `CENTREXT_EMBEDDINGS_KEY` also works.
+You can also pipe the key in when you set the provider: `centrext embeddings set --provider voyage --key-stdin < keyfile`.
 
-Embedding sends text to the provider, so it only covers namespaces whose policy allows content to leave the device. New namespaces are `local_only`, and stay full-text until you opt one in:
+Providers are `openai`, `voyage`, or any `openai-compatible` endpoint (with `--base-url` and `--model`). The base URL must use https; plain http is only allowed for `localhost` and `127.0.0.1`. The key is kept in the OS keychain, never in the config file. `CENTREXT_EMBEDDINGS_KEY`, then the provider's own variable (`OPENAI_API_KEY`, `VOYAGE_API_KEY`), override the keychain.
 
-```bash
-centrext namespace policy NAMESPACE local_primary
-```
+With embeddings on, search is hybrid: full-text and vector similarity are each scaled to 0 to 1, blended, and weighted by trust. Without them, ranking is exactly the full-text ranking.
 
-Vectors are computed during searches, or all at once with `centrext embeddings sync`. If the API is slow or down, search falls back to full-text. Queries that contain secrets are never sent.
+Privacy rules:
+
+- **`local_only` namespaces are never sent.** Embedding sends text to the provider, so it only covers namespaces whose policy allows content to leave the device. New namespaces are `local_only`, and stay full-text until you opt one in:
+
+  ```bash
+  centrext namespace policy NAMESPACE local_primary
+  ```
+
+  A search limited to `local_only` namespaces doesn't send the query either.
+- **Queries that contain secrets are never sent.** They are searched full-text only.
+- **Failures fall back to full-text.** If the API errors or takes longer than 4 seconds, the search returns full-text results and prints a warning to stderr.
+
+Vectors are stored in the encrypted store, one per item version and model, so a revised item gets a new vector and superseded, deleted or expired items are never matched. They are computed during searches (up to 64 items per search), or all at once with `centrext embeddings sync`. See coverage with `centrext embeddings show` or `centrext doctor`, and turn embeddings off with `centrext embeddings off`.
 
 </details>
 
@@ -218,7 +230,14 @@ Vectors are computed during searches, or all at once with `centrext embeddings s
 centrext connect claude-code --prompt-context on
 ```
 
-Each prompt is matched against saved context **on your machine**, and the best clear match is added to what Claude sees. It's tuned for precision: an item must match several words of the prompt, only reviewed or confirmed items qualify, nothing is repeated within a session, and the prompt is never stored or sent anywhere. Turn it off with `--prompt-context off`.
+Each prompt is matched against saved context **on your machine**, and the best clear match is added to what Claude sees. Matching is always full-text, even with embeddings on, so the prompt is never stored or sent anywhere. It's tuned for precision:
+
+- an item must match at least two distinct words of the prompt,
+- only user-verified, trusted or session-confirmed items qualify; `agent_reported` observations never do,
+- nothing already delivered in the session is repeated,
+- at most one item, within about 400 tokens, is added.
+
+Turn it off with `--prompt-context off`.
 
 </details>
 
@@ -235,7 +254,7 @@ Each prompt is matched against saved context **on your machine**, and the best c
 | `namespace list / create / link / policy` | Manage namespaces, their identities and storage policy |
 | `link NAMESPACE` | Pin a repo to a namespace with a `.centrext` file |
 | `export` | Write the repo's verified decisions to `.centrext-export/` for teammates |
-| `embeddings enable / key / status / sync / disable` | Optional semantic search |
+| `embeddings set / key / show / sync / off` | Optional semantic search |
 | `stats` | See what gets saved, and how often other agents retrieve and use it |
 | `agent register / list / grant / revoke` | Manage agents and their access |
 | `mcp`, `hook` | Started by your clients, not by you |
@@ -259,6 +278,8 @@ Ranking changes are judged on a labeled set in `internal/eval`: 30 items, 60 sea
 | Search, all queries | 83% precision@5, 90% recall@5, 0 stale results |
 | Search, paraphrased queries | 49% precision@5, 64% recall@5, which is the gap embeddings target |
 | Per-prompt context | 93% precision; silent on all 14 prompts with no answer |
+
+`go test ./internal/eval` runs the full-text, hybrid and per-prompt evaluations offline and fails if any falls below its recorded floor or returns a stale item. The hybrid run uses a deterministic offline embedder, so it checks the wiring and guards against regressions; it says little about quality with a real model. Raise the floors when ranking improves, and never lower them to make a change pass.
 
 ## 🗺️ Roadmap
 
